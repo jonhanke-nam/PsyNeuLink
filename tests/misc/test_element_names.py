@@ -125,3 +125,46 @@ def test_explicit_inputport_length_mismatch_raises():
             input_ports=[pnl.InputPort(name='InputPort-0',
                                        element_names=['a', 'b', 'c'])],
         )
+
+
+def test_dict_spec_element_names_on_input_and_output_ports():
+    """A Port specification dictionary honours an ``element_names`` entry
+    (it used to be mistaken for the Port's name and dropped)."""
+    m = pnl.TransferMechanism(
+        input_shapes=[2],
+        name='m',
+        input_ports=[{pnl.NAME: 'X', 'element_names': ['a', 'b']}],
+        output_ports=[{pnl.NAME: 'Y', 'element_names': ['c', 'd']}],
+    )
+    assert m.input_ports[0].name == 'X'
+    assert m.input_ports[0].element_names == ['a', 'b']
+    assert m.output_ports[0].name == 'Y'
+    assert m.output_ports[0].element_names == ['c', 'd']
+
+
+def test_dict_spec_element_names_without_name():
+    """``element_names`` alone in the dictionary keeps the default Port name."""
+    m = pnl.TransferMechanism(
+        input_shapes=[2], name='m',
+        input_ports=[{'element_names': ['a', 'b']}],
+    )
+    assert m.input_ports[0].name == 'InputPort-0'
+    assert m.input_ports[0].element_names == ['a', 'b']
+
+
+def test_dict_spec_element_names_length_mismatch_raises():
+    with pytest.raises(PortError):
+        pnl.TransferMechanism(
+            input_shapes=[2], name='m',
+            input_ports=[{pnl.NAME: 'X', 'element_names': ['only_one']}],
+        )
+
+
+def test_dict_spec_element_names_executes_unchanged():
+    """Labels are metadata only: execution matches an unlabeled Mechanism."""
+    labeled = pnl.TransferMechanism(
+        input_shapes=[2], name='labeled',
+        input_ports=[{pnl.NAME: 'X', 'element_names': ['a', 'b']}],
+    )
+    plain = pnl.TransferMechanism(input_shapes=[2], name='plain')
+    assert (labeled.execute([[1.0, 2.0]]) == plain.execute([[1.0, 2.0]])).all()
