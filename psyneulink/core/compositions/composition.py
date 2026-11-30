@@ -4654,6 +4654,16 @@ class Composition(Composition_Base, metaclass=ComponentsMeta):
                 matrix = proj.matrix.base
             except AttributeError:
                 matrix = getattr(proj, "matrix", None)
+            except ParameterNoValueError:
+                # ``.base`` reads the projection's most recent context. When
+                # the graph is (re)built while setting up a controller
+                # simulation, that context is the simulation's, and the
+                # matrix has no value there yet. Labels are structural, so
+                # read the context-free value (execution_id None) instead.
+                try:
+                    matrix = proj.parameters.matrix.get(None)
+                except (AttributeError, ParameterNoValueError):
+                    return False
             return _matrix_is_identity(matrix)
 
         for node in self.nodes:
