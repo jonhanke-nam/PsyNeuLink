@@ -864,6 +864,9 @@ class PortError(ComponentError):
     pass
 
 
+ELEMENT_NAMES = 'element_names'
+
+
 def _validate_element_names_length(port):
     # #11 polish: element_names is a flat list of labels, one per
     # element of the port's value vector. If the count doesn't match
@@ -2921,6 +2924,12 @@ def _parse_port_spec(port_type=None,
     PORT_SPEC_ARG = 'port_spec'
     port_specification = None
     port_specific_args = {}
+    # #11: ``element_names`` in a Port specification dictionary is a
+    # constructor argument, not a Port attribute or a name. Set it aside
+    # here (otherwise the {<Port_Name>: [<projection_spec>, ...]} rule
+    # below mistakes the key for the Port's name) and hand it to the
+    # constructor via port_dict at the end.
+    element_names_spec = None
 
     # If there is a port_specs arg passed from _instantiate_port:
     if PORT_SPEC_ARG in port_spec:
@@ -2982,6 +2991,7 @@ def _parse_port_spec(port_type=None,
             #    to replace those explicitly specified in the call to _instantiate_port (i.e., passed in standard_args)
             #    (use copy so that items in port_spec dict are not deleted when called from _validate_params)
             port_specific_args = copy_parameter_value(port_spec[PORT_SPEC_ARG])
+            element_names_spec = port_specific_args.pop(ELEMENT_NAMES, None)
             standard_args.update({key: port_specific_args[key]
                                   for key in port_specific_args
                                   if key in standard_args and port_specific_args[key] is not None})
@@ -3478,7 +3488,27 @@ def _parse_port_spec(port_type=None,
     if proj_is_feedback:
         port_dict['params']['projections'][0].projection[FEEDBACK]=True
 
+    if element_names_spec is not None:
+        if not _port_type_accepts_element_names(port_type):
+            raise PortError(f"'{ELEMENT_NAMES}' was specified for a {port_type.__name__} of {owner.name}, "
+                            f"but only InputPorts and OutputPorts accept it.")
+        port_dict[ELEMENT_NAMES] = list(element_names_spec)
+
     return port_dict
+
+
+def _port_type_accepts_element_names(port_type):
+    """True if *port_type* (or a class it inherits from) takes an ``element_names`` constructor argument."""
+    for cls in getattr(port_type, '__mro__', ()):
+        init = cls.__dict__.get('__init__')
+        if init is None:
+            continue
+        try:
+            if ELEMENT_NAMES in inspect.signature(init).parameters:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
 
 
 # FIX: REPLACE mech_port_attribute WITH DETERMINATION FROM port_type
