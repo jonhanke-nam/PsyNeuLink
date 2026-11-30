@@ -14,6 +14,8 @@ Surface tested:
     stray ``element_names: None`` in their metadata.
 """
 
+import pytest
+
 import psyneulink as pnl
 from psyneulink.core.globals.mdf import generate_json, generate_script_from_mdf
 
@@ -80,6 +82,18 @@ def test_script_generator_emits_element_names_kwarg():
     assert m2.output_ports[0].element_names == ['red_word', 'green_word']
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Upstream regression from PrincetonUniversity devel ceb313b1ca "
+        "('treewide: support >2D input/output'): a pre-built InputPort object "
+        "keeps a 1D default variable while ports are now 2D, so the input CIM "
+        "port is built with shape (1,) and the identity projection to a "
+        "2-wide port fails ('Sender shape ((1,)) must equal receiver shape "
+        "((2,))'). Fails on Princeton devel with no element_names at all. "
+        "Strict, so this flips to a failure once upstream fixes it."
+    ),
+)
 def test_divergent_port_labels_not_surfaced_as_shorthand():
     """If input and output port carry different labels, the mechanism's
     metadata shorthand isn't emitted (the labels still live on each

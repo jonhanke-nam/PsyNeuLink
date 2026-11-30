@@ -21,11 +21,12 @@ runs:
       env:
         RUNNER_OS: ${{ runner.os }}
         HOMEBREW_NO_AUTO_UPDATE: 1
-      # Composited actions can't use step conditionals.
+      # Composited actions can't use step conditionals. Use bash case to diverge based on OS.
+      # Linux: make sure xdg-open is installed, graphviz needs it.
       run: |
         case "$RUNNER_OS" in
           macOS*) brew install graphviz ;;
-          Linux*) sudo apt-get update && sudo apt-get install -y --no-install-recommends graphviz ;;
+          Linux*) sudo apt-get update && sudo apt-get install -y --no-install-recommends graphviz xdg-utils;;
           Windows*) choco install --no-progress -y graphviz --version=2.38.0.20190211 ;;
           *) echo "Unsupported OS"; exit 1 ;;
         esac
@@ -79,8 +80,8 @@ runs:
       id: dist
       shell: bash
       run: |
-        pip install setuptools wheel
-        python setup.py sdist bdist_wheel
+        pip install build
+        python -m build
         echo "wheel=$(ls dist/*.whl)" | tee -a "$GITHUB_OUTPUT"
         echo "sdist=$(ls dist/*.tar.gz)" | tee -a "$GITHUB_OUTPUT"
 
@@ -110,7 +111,7 @@ runs:
         CACHED=`pip cache list | cut -f 2,3 -d- | tail -n+3`
         for P in $CACHED; do
           # Remove cached and not installed
-          if [ `echo $INSTALLED | grep -o $P | wc -l` == "0" ] ; then
+          if [ `echo $INSTALLED | grep -i -o $P | wc -l` == "0" ] ; then
             pip cache remove -v $P || true
           fi
         done
@@ -119,7 +120,7 @@ runs:
       if: ${{ steps.new_package.conclusion == 'success' && steps.new_package.outputs.new_package != '' }}
       shell: bash
       run: |
-        if [ $(pip list | grep -o ${{ steps.new_package.outputs.new_package }} | wc -l) != "0" ] ; then
+        if [ $(pip list | grep -i -o ${{ steps.new_package.outputs.new_package }} | wc -l) != "0" ] ; then
           pip show ${{ steps.new_package.outputs.new_package }} | grep 'Version' | tee installed_version.deps
           cmp -s new_version.deps installed_version.deps || echo "::error::Package version restricted by dependencies: ${{ steps.new_package.outputs.new_package }}"
           diff new_version.deps installed_version.deps

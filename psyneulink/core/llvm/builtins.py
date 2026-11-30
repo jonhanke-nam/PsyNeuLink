@@ -508,7 +508,7 @@ def _generate_get_printf_address(module):
 
 def _generate_cpu_builtins_module(_float_ty):
     """Generate function wrappers for log, exp, and pow intrinsics."""
-    module = ir.Module(name="cpu_builtins")
+    module = ir.Module(name="pnl_builtins_cpu")
     for intrinsic in ('sin', 'cos', 'exp', 'log'):
         _generate_intrinsic_wrapper(module, intrinsic, _float_ty, [_float_ty])
 
@@ -1216,7 +1216,7 @@ def _setup_rand_lemire_int32(ctx, state_ty, gen_int32):
         builder.ret_void()
 
     # Apply rejection sampling
-    leftover_ptr = builder.alloca(leftover.type)
+    leftover_ptr = builder.alloca(leftover.type, name="leftover")
     builder.store(leftover, leftover_ptr)
 
     rand_range_64 = builder.zext(rand_range, ir.IntType(64))

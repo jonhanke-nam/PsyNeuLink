@@ -62,22 +62,9 @@ if ptx_enabled:
 # Compiler binding
 __initialized = False
 
-# llvmlite>=0.44 introduced new pass manager, but it was broken on windows[1].
-# The new pass manager is, however, required starting llvmlite-0.45.0.[2]
-# [1] https://github.com/numba/llvmlite/issues/1078
-# [2] https://github.com/numba/llvmlite/pull/1092
-__required_version_for_new_pass_manager = '0.45.0' if sys.platform == "win32" else '0.44.0'
-__cpu_use_new_pass_manager = version.parse(llvmlite.__version__) >= version.parse(__required_version_for_new_pass_manager)
-__gpu_use_new_pass_manager = version.parse(llvmlite.__version__) >= version.parse('0.44.0')
-
 def _binding_initialize():
     global __initialized
     if not __initialized:
-        # calling binding.initalize() is not needed in later versions
-        # of llvmlite, and throws exception in >=0.45.0
-        if version.parse(llvmlite.__version__) < version.parse('0.45.0'):
-            binding.initialize()
-
         if not ptx_enabled:
             # native == currently running CPU. ASM printer includes opcode emission
             binding.initialize_native_target()
@@ -89,37 +76,22 @@ def _binding_initialize():
         __initialized = True
 
 
-def _new_pass_builder(target_machine, opt_level, extra_opts = dict()):
+def _create_pass_builder(target_machine, opt_level, extra_opts=dict()):
     pto = binding.create_pipeline_tuning_options(speed_level=opt_level)
-    pto.loop_vectorization = opt_level != 0
-    pto.slp_vectorization = opt_level != 0
 
-    assert set(extra_opts.keys()).issubset(dir(pto)), dir(pto)
+    opts = {'loop_vectorization': opt_level != 0,
+            'slp_vectorization': opt_level != 0,
+            **extra_opts,
+           }
 
-    for key, value in extra_opts.items():
+    assert set(opts.keys()).issubset(dir(pto)), "Unsupported opt: {}".format(opts.keys().difference(dir(pto)))
+
+    for key, value in opts.items():
         setattr(pto, key, value)
 
     pass_builder = binding.create_pass_builder(target_machine, pto)
 
     return pass_builder
-
-def _old_pass_manager(target_machine, opt_level, extra_opts = dict()):
-    pass_manager_builder = binding.PassManagerBuilder()
-    pass_manager_builder.loop_vectorize = opt_level != 0
-    pass_manager_builder.slp_vectorize = opt_level != 0
-    pass_manager_builder.opt_level = opt_level
-
-    assert set(extra_opts.keys()).issubset(dir(pass_manager_builder))
-
-    for key, value in extra_opts.items():
-        setattr(pass_manager_builder, key, value)
-
-    # Create module pass manager and populate it with analysis and opt passes
-    pass_manager = binding.ModulePassManager()
-    target_machine.add_analysis_passes(pass_manager)
-    pass_manager_builder.populate(pass_manager)
-
-    return pass_manager
 
 def _cpu_jit_constructor():
     _binding_initialize()
@@ -135,17 +107,14 @@ def _cpu_jit_constructor():
                                                           opt=opt_level,
                                                           reloc='static')
 
-    if __cpu_use_new_pass_manager:
-        pass_manager = None
-        pass_builder = _new_pass_builder(cpu_target_machine, opt_level)
-    else:
-        pass_manager = _old_pass_manager(cpu_target_machine, opt_level)
-        pass_builder = None
+    pass_builder = _create_pass_builder(cpu_target_machine, opt_level)
 
     # And an execution engine with a builtins backing module
     builtins_module = _generate_cpu_builtins_module(LLVMBuilderContext.get_current().float_ty)
 
-    backing_mod = binding.parse_assembly(str(builtins_module))
+    backing_mod = _parse_module(builtins_module)
+    backing_mod.triple = cpu_target_machine.triple
+    backing_mod.data_layout = str(cpu_target_machine.target_data)
     backing_mod.verify()
 
     if "dump-llvm-gen" in debug_env:
@@ -154,7 +123,7 @@ def _cpu_jit_constructor():
 
     cpu_jit_engine = binding.create_mcjit_compiler(backing_mod, cpu_target_machine)
 
-    return cpu_jit_engine, cpu_target_machine, pass_manager, pass_builder
+    return cpu_jit_engine, cpu_target_machine, pass_builder
 
 
 def _ptx_jit_constructor():
@@ -180,31 +149,12 @@ def _ptx_jit_constructor():
 
     ptx_target_machine = ptx_target.create_target_machine(cpu=ptx_sm, opt=opt_level, features=use_ptx)
 
-    # The threshold of '64' is empirically selected on GF 3050
-    extra_opts = {'size_level' : 1, 'inlining_threshold': 64}
+    ptx_pass_builder = _create_pass_builder(ptx_target_machine, opt_level)
 
-    if __gpu_use_new_pass_manager:
-        # Inlining threshold is not supported until llvmlite-0.45.0
-        # [1] https://github.com/numba/llvmlite/commit/ccfbf78bd838fef886a1ec9fc4a353ec952fa035
-        if version.parse(llvmlite.__version__) < version.parse('0.45.0'):
-            extra_opts.pop('inlining_threshold', None)
-
-        # size_level check is mismatched between Python and C++ until 0.46 [1]
-        # even then size_level is only allowed for opt_level==2
-        # [1] https://github.com/numba/llvmlite/issues/1306
-        if version.parse(llvmlite.__version__) < version.parse('0.46.0') or opt_level != 2:
-            extra_opts.pop('size_level', None)
-
-        ptx_pass_builder = _new_pass_builder(ptx_target_machine, opt_level, extra_opts)
-        ptx_pass_manager = None
-    else:
-        ptx_pass_manager = _old_pass_manager(ptx_target_machine, opt_level, extra_opts)
-        ptx_pass_builder = None
-
-    return ptx_target_machine, ptx_pass_manager, ptx_pass_builder
+    return ptx_target_machine, ptx_pass_builder
 
 
-def _try_parse_module(module):
+def _parse_module(module):
     module_text_ir = str(module)
 
     if "dump-llvm-gen" in debug_env:
@@ -215,12 +165,18 @@ def _try_parse_module(module):
     # "assembly" in this case is LLVM IR assembly.
     # This is intentional design decision to ease
     # compatibility between LLVM versions.
-    try:
-        mod = binding.parse_assembly(module_text_ir)
-        mod.verify()
-    except Exception as e:
-        print("ERROR: llvm parsing failed: {}".format(e))
-        mod = None
+    start = time.perf_counter()
+
+    mod = binding.parse_assembly(module_text_ir)
+    mod.verify()
+
+    finish = time.perf_counter()
+
+    # Set the name explicitly otherwise the parser assigns default ("<string>")
+    mod.name = module.name
+
+    if "time_stat" in debug_env:
+        print("Time to parse LLVM modules '{}': {}".format(module.name, finish - start))
 
     return mod
 
@@ -228,33 +184,38 @@ def _try_parse_module(module):
 class jit_engine:
     def __init__(self):
         self._jit_engine = None
-        self._jit_pass_manager = None
         self._jit_pass_builder = None
         self._jit_target_machine = None
-        self.__mod = None
+
+        # Keep all functions runnable by the engine in a single module
+        self.__engine_mod = None
 
         # Add an extra reference to make sure it's not destroyed before
         # all instances of jit_engine
         self.__debug_env = debug_env
 
-        self.staged_modules = set()
-        self.compiled_modules = set()
+        self._staged_modules = []
 
         # Track few statistics:
         self.__optimized_modules = 0
         self.__linked_modules = 0
-        self.__parsed_modules = 0
 
     def __del__(self):
         if "stat" in self.__debug_env:
             s = type(self).__name__
             print("Total optimized modules in '{}': {}".format(s, self.__optimized_modules))
             print("Total linked modules in '{}': {}".format(s, self.__linked_modules))
-            print("Total parsed modules in '{}': {}".format(s, self.__parsed_modules))
 
-    def opt_and_add_bin_module(self, module):
+    def optimize_module(self, module):
+        assert module.triple == self._target_machine.triple, \
+            "Triple mismatch: {} vs. {}".format(module.triple, self._target_machine.triple)
+        assert module.data_layout == str(self._target_machine.target_data), \
+            "Data layout mismatch: {} vs. {}".format(module.data_layout, self._target_machine.data_layout)
+
         start = time.perf_counter()
-        self._pass_manager.run(module, self._pass_builder)
+        pass_manager = self._pass_builder.getModulePassManager()
+        pass_manager.add_verifier()
+        pass_manager.run(module, self._pass_builder)
         finish = time.perf_counter()
 
         if "time_stat" in debug_env:
@@ -264,11 +225,14 @@ class jit_engine:
             with open(self.__class__.__name__ + '-' + str(self.__optimized_modules) + '.opt.ll', 'w') as dump_file:
                 dump_file.write(str(module))
 
-        # This prints generated x86 assembly
+        # This prints generated assembly
         if "dump-asm" in self.__debug_env:
             with open(self.__class__.__name__ + '-' + str(self.__optimized_modules) + '.S', 'w') as dump_file:
                 dump_file.write(self._target_machine.emit_assembly(module))
 
+        self.__optimized_modules += 1
+
+    def add_module_to_engine(self, module):
         start = time.perf_counter()
         self._engine.add_module(module)
         self._engine.finalize_object()
@@ -277,31 +241,13 @@ class jit_engine:
         if "time_stat" in debug_env:
             print("Time to finalize LLVM module bundle '{}': {}".format(module.name, finish - start))
 
-        self.__optimized_modules += 1
-
-    def _remove_bin_module(self, module):
+    def remove_module_from_engine(self, module):
         if module is not None:
             self._engine.remove_module(module)
 
-    def opt_and_append_bin_module(self, module):
-        mod_name = module.name
-        if self.__mod is None:
-            self.__mod = module
-        else:
-            self._remove_bin_module(self.__mod)
-            # Linking here invalidates 'module'
-            self.__mod.link_in(module)
-            self.__linked_modules += 1
-
-        if "dump-llvm-gen" in debug_env:
-            with open(mod_name + '.linked.ll', 'w') as dump_file:
-                dump_file.write(str(self.__mod))
-
-        self.opt_and_add_bin_module(self.__mod)
-
     def clean_module(self):
-        self._remove_bin_module(self.__mod)
-        self.__mod = None
+        self.remove_module_from_engine(self.__engine_mod)
+        self.__engine_mod = None
 
     @property
     def _engine(self):
@@ -318,52 +264,43 @@ class jit_engine:
         return self._jit_target_machine
 
     @property
-    def _pass_manager(self):
-        # use new pass manager
-        if self._pass_builder is not None:
-            return self._pass_builder.getModulePassManager()
-
-        # use old pass manager
-        if self._jit_pass_manager is None:
-            self._init()
-
-        return self._jit_pass_manager
-
-    @property
     def _pass_builder(self):
-        if self._jit_pass_builder is None and self._jit_pass_manager is None:
+        if self._jit_pass_builder is None:
             self._init()
 
         return self._jit_pass_builder
 
     def stage_compilation(self, modules):
-        self.staged_modules |= modules
+        self._staged_modules += modules
 
-    # Unfortunately, this needs to be done for every jit_engine.
-    # Linking step in opt_and_add_bin_module invalidates 'mod_bundle',
-    # so it can't be linked multiple times (in multiple engines).
-    # These modules are still using 'unknown-unknown-unknown' triple
+    # This needs to be done for every jit_engine to set the triple and layout.
+    # The staged modules are still using 'unknown-unknown-unknown' triple.
     def compile_staged(self):
-        # Parse generated modules and link them
-        mod_bundle = binding.parse_assembly("")
+        if self.__engine_mod is None:
+            self.__engine_mod = binding.parse_assembly("")
+            self.__engine_mod.triple = self._target_machine.triple
+            self.__engine_mod.data_layout = str(self._target_machine.target_data)
 
-        while self.staged_modules:
-            m = self.staged_modules.pop()
+        else:
+            self.remove_module_from_engine(self.__engine_mod)
 
-            start = time.perf_counter()
-            new_mod = _try_parse_module(m)
-            finish = time.perf_counter()
+        # Link staged modules
+        while self._staged_modules:
+            new_mod = self._staged_modules.pop(0)
+            new_mod.triple = self._target_machine.triple
+            new_mod.data_layout = str(self._target_machine.target_data)
 
-            if "time_stat" in debug_env:
-                print("Time to parse LLVM modules '{}': {}".format(m.name, finish - start))
+            self.__engine_mod.name = new_mod.name  # Set the name of the last module
+            self.__engine_mod.link_in(new_mod)
+            self.__linked_modules += 1
 
-            self.__parsed_modules += 1
-            if new_mod is not None:
-                mod_bundle.link_in(new_mod)
-                mod_bundle.name = m.name  # Set the name of the last module
-                self.compiled_modules.add(m)
 
-        self.opt_and_append_bin_module(mod_bundle)
+        if "dump-llvm-gen" in debug_env:
+            with open(self.__engine_mod.name + '.linked.ll', 'w') as dump_file:
+                dump_file.write(str(self.__engine_mod))
+
+        self.optimize_module(self.__engine_mod)
+        self.add_module_to_engine(self.__engine_mod)
 
 
 class cpu_jit_engine(jit_engine):
@@ -374,11 +311,10 @@ class cpu_jit_engine(jit_engine):
 
     def _init(self):
         assert self._jit_engine is None
-        assert self._jit_pass_manager is None
         assert self._jit_pass_builder is None
         assert self._jit_target_machine is None
 
-        self._jit_engine, self._jit_target_machine, self._jit_pass_manager, self._jit_pass_builder = _cpu_jit_constructor()
+        self._jit_engine, self._jit_target_machine, self._jit_pass_builder = _cpu_jit_constructor()
         if self._object_cache is not None:
             self._jit_engine.set_object_cache(self._object_cache)
 
@@ -395,13 +331,16 @@ __device__ int64_t __pnl_builtin_get_printf_address() {{ return 0; }}
 
 
 class ptx_jit_engine(jit_engine):
-    class cuda_engine():
+    class cuda_engine:
         def __init__(self, tm):
             self._modules = {}
             self._target_machine = tm
 
-            # -dc option tells the compiler that the code will be used for linking
-            self._generated_builtins = pycuda.compiler.compile(_ptx_builtin_source.format(type=str(LLVMBuilderContext.get_current().float_ty)), target='cubin', options=['-dc'])
+            type_specialized_builtins = _ptx_builtin_source.format(type=str(LLVMBuilderContext.get_current().float_ty))
+
+            # The -dc option tells the compiler that the code will be used for
+            # linking and doesn't have entry points (main, kernels, ...)
+            self._generated_builtins = pycuda.compiler.compile(type_specialized_builtins, target='cubin', options=['-dc'])
 
         def set_object_cache(cache):
             pass
@@ -413,22 +352,22 @@ class ptx_jit_engine(jit_engine):
                 start_time = time.perf_counter()
                 ptx = self._target_machine.emit_assembly(module)
                 ptx_time = time.perf_counter()
-                mod = pycuda.compiler.DynamicModule(link_options=[(pycuda.driver.jit_option.MAX_REGISTERS, max_regs)])
-                mod.add_data(self._generated_builtins, pycuda.driver.jit_input_type.CUBIN, "builtins.cubin")
-                mod.add_data(ptx.encode(), pycuda.driver.jit_input_type.PTX, module.name + ".ptx")
-                module_time = time.perf_counter()
-                ptx_mod = mod.link()
-                finish_time = time.perf_counter()
-                if "time_stat" in debug_env:
-                    print("Time to emit PTX module bundle '{}'({} lines): {}".format(module.name, len(ptx.splitlines()), ptx_time - start_time))
-                    print("Time to add PTX module bundle '{}': {}".format(module.name, module_time - ptx_time))
-                    print("Time to link PTX module bundle '{}': {}".format(module.name, finish_time - module_time))
-                    print("Total time to process PTX module bundle '{}': {}".format(module.name, finish_time - start_time))
-
             except Exception as e:
                 print("FAILED to generate PTX module:", e)
                 print(ptx)
-                return None
+                raise
+
+            mod = pycuda.compiler.DynamicModule(link_options=[(pycuda.driver.jit_option.MAX_REGISTERS, max_regs)])
+            mod.add_data(self._generated_builtins, pycuda.driver.jit_input_type.CUBIN, "builtins.cubin")
+            mod.add_data(ptx.encode(), pycuda.driver.jit_input_type.PTX, module.name + ".ptx")
+            module_time = time.perf_counter()
+            ptx_mod = mod.link()
+            finish_time = time.perf_counter()
+            if "time_stat" in debug_env:
+                print("Time to emit PTX module bundle '{}'({} lines): {}".format(module.name, len(ptx.splitlines()), ptx_time - start_time))
+                print("Time to add PTX module bundle '{}': {}".format(module.name, module_time - ptx_time))
+                print("Time to link PTX module bundle '{}': {}".format(module.name, finish_time - module_time))
+                print("Total time to process PTX module bundle '{}': {}".format(module.name, finish_time - start_time))
 
             self._modules[module] = ptx_mod
 
@@ -453,20 +392,27 @@ class ptx_jit_engine(jit_engine):
 
     def _init(self):
         assert self._jit_engine is None
-        assert self._jit_pass_manager is None
         assert self._jit_pass_builder is None
         assert self._jit_target_machine is None
 
-        self._jit_target_machine, self._jit_pass_manager, self._jit_pass_builder = _ptx_jit_constructor()
+        self._jit_target_machine, self._jit_pass_builder = _ptx_jit_constructor()
         self._jit_engine = ptx_jit_engine.cuda_engine(self._jit_target_machine)
 
     def get_kernel(self, name):
         kernel = self._engine._find_kernel(name + "_cuda_kernel")
         if kernel is None:
+            # The kernel function is created below and compiled immediately.
+            # If it's not present, then it's not generated
             function = _find_llvm_function(name)
-            wrapper_mod = _gen_cuda_kernel_wrapper_module(function)
-            self.stage_compilation({wrapper_mod})
+
+            # Do not use BuilderContext, it stages its modules for all engines.
+            # That won't work as the wrapper uses PTX only intrinsics.
+            gen_wrapper_mod = _gen_cuda_kernel_wrapper_module(function)
+            parsed_wrapper_mod = _parse_module(gen_wrapper_mod)
+
+            self.stage_compilation([parsed_wrapper_mod])
             self.compile_staged()
+
             kernel = self._engine._find_kernel(name + "_cuda_kernel")
 #            kernel.set_cache_config(pycuda.driver.func_cache.PREFER_L1)
 
