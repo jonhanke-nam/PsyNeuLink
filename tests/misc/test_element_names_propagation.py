@@ -189,3 +189,26 @@ def test_nested_composition_propagates_through_cims():
     # The outer sink, which receives via an identity projection from
     # nested.output_CIM, inherits the labels.
     assert outer_sink.input_ports[0].element_names == ["red", "green"]
+
+
+def test_propagation_when_matrix_has_no_value_in_most_recent_context():
+    """Rebuilding the graph while a controller sets up a simulation must not
+    raise: the projection's most recent context is then the simulation's, and
+    its matrix has no value there yet. Propagation should read the
+    context-free matrix and still carry the labels across."""
+    src = pnl.TransferMechanism(
+        input_shapes=[2], name="src", element_names=["red", "green"],
+    )
+    dst = pnl.TransferMechanism(input_shapes=[2], name="dst")
+    comp = pnl.Composition(name="comp")
+    comp.add_linear_processing_pathway([src, dst])
+    _run_propagation(comp)
+
+    dst.input_ports[0].element_names = None
+    proj = dst.input_ports[0].path_afferents[0]
+    sim = pnl.Context(execution_id="comp-sim-never-run")
+    proj.most_recent_context = sim
+    proj.function.most_recent_context = sim
+
+    comp._propagate_element_names()
+    assert dst.input_ports[0].element_names == ["red", "green"]
